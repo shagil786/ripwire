@@ -17,6 +17,9 @@
 # Also asserts B0 clean-specifier capture (--deps shows `./x`, not the clause), MONOTONICITY, determinism,
 # warm==cold, and well-formed XML.
 #
+# #550 IMPORT-EQUALS (below): `import y = require('./lib/y')` draws the same file edge and binds `y.build()`
+# the same way `import * as y from './lib/y'` does. The arm is red on a binary that still drops the clause.
+#
 # Usage:  test/tsimportprecisecheck.sh   |   RIPWIRE_BIN=asan/ripwire test/tsimportprecisecheck.sh
 # Exits non-zero on any failure. Does NOT edit test/regression.sh or test/golden.xml.
 
@@ -264,6 +267,133 @@ else
   pn_has '<f p="index.ts" afferent="1"/>'      "'..' from sub/ lands on index.ts (per-probe path)"
   pn_has '<f p="sub2/index.ts" afferent="2"/>' "'./' and '.' from sub2/ land on sub2/index.ts (per-probe path)"
   pn_has '<f p="sub/s.ts" includes="1" afferent="0" instab="0.00" transitive="1">' "an escape above the root resolves to nothing"
+fi
+
+# ── #550 IMPORT-EQUALS: `import y = require('./m')` is the namespace import ─────────────────────────
+# Red on main: --impact=lib/y.ts lists only use_star.ts, and viaEquals is a declined call between both
+# `build` definitions. After the port, use_eq.ts is an importer beside use_star.ts and viaEquals reads
+# of_def of lib/y.ts (not the decoy). viaMissing stays declined: ./nosuch/y is not a file. A second tree
+# puts the same relative specifier in two packages; each must bind its own lib/y.ts, and deleting pkg_b's
+# file must not fall back to pkg_a, to lib/y.ts at the root, or to a root y.ts that only shares the basename.
+# Near misses that must not become a resolved module edge: a local `y` shadowing the import, a namespace
+# body, an ambient `declare module`, `import a = B.C`, `export import`, and a bare `require('lodash')`
+# (an unresolved specifier, same as `import * as`, never an importer of an in-tree lodash.ts).
+IE="$TMP/importequals"
+mkdir -p "$IE/lib" "$IE/decoy"
+printf 'export function build() { return 1 }\n' >"$IE/lib/y.ts"
+printf 'export function build() { return 2 }\n' >"$IE/decoy/y.ts"
+printf "import y = require('./lib/y');\nexport function viaEquals() { return y.build() }\n" >"$IE/use_eq.ts"
+printf "import * as y from './lib/y';\nexport function viaStar() { return y.build() }\n" >"$IE/use_star.ts"
+printf "import y = require('./nosuch/y');\nexport function viaMissing() { return y.build() }\n" >"$IE/use_missing.ts"
+"$BIN" "$IE" --no-cache --impact=lib/y.ts >"$TMP/ie.impact" 2>/dev/null
+"$BIN" "$IE" --no-cache --callers=build >"$TMP/ie.callers" 2>/dev/null
+"$BIN" "$IE" --no-cache --deps >"$TMP/ie.deps" 2>/dev/null
+ie_has(){  # $1 file  $2 fragment  $3 what
+  if grep -qF "$2" "$TMP/$1"; then ok "import-equals: $3"; else no "import-equals: $3"; echo "    missing: $2"; fi
+}
+ie_hasnt(){
+  if grep -qF "$2" "$TMP/$1"; then no "import-equals: $3"; echo "    unexpected: $2"; else ok "import-equals: $3"; fi
+}
+ie_has ie.impact '<f p="use_star.ts"/>' "use_star.ts is an importer of lib/y.ts (the form that already works)"
+ie_has ie.impact '<f p="use_eq.ts"/>' "use_eq.ts is an importer of lib/y.ts beside use_star.ts"
+ie_has ie.impact 'importers="2"' "lib/y.ts has both importers and not the missing module"
+ie_hasnt ie.impact 'use_missing.ts' "use_missing.ts is not an importer of lib/y.ts"
+ie_has ie.callers '<s t="fn" n="viaStar" p="use_star.ts:2" of_def="2"' "viaStar binds lib/y.ts (of_def=2), not decoy/y.ts"
+ie_has ie.callers '<s t="fn" n="viaEquals" p="use_eq.ts:2" of_def="2"' "viaEquals binds lib/y.ts the same way"
+ie_hasnt ie.callers '<dc in="viaEquals"' "viaEquals is not left declined"
+ie_has ie.callers '<dc in="viaMissing" p="use_missing.ts:2" cands="2" via="declined"' "viaMissing stays declined (./nosuch/y is not a file)"
+ie_has ie.deps '<f p="use_eq.ts" includes="1" afferent="0" instab="1.00" transitive="2"><inc t="./lib/y"/>' "use_eq.ts resolves ./lib/y"
+ie_has ie.deps '<f p="use_missing.ts" includes="1" afferent="0" instab="0.00" transitive="1"><inc t="./nosuch/y"/>' "use_missing.ts records ./nosuch/y unresolved and does not guess a file"
+if ! grep -qF '<s t="fn" n="viaEquals" p="use_eq.ts:2" of_def="2"' "$TMP/ie.callers"; then
+  echo '    --impact=lib/y.ts'
+  sed 's/></>\n</g' "$TMP/ie.impact" | grep -E '<impact |<f ' || true
+  echo '    --callers=build'
+  sed 's/></>\n</g' "$TMP/ie.callers" | grep -E '<callers |<def |<s |<dc ' || true
+fi
+if grep -q 'decoy/y.ts' "$TMP/ie.impact"; then no "import-equals: impact of lib/y.ts named the decoy"; else ok "import-equals: the decoy is not an importer of lib/y.ts"; fi
+
+# Two packages, then pkg_b's module deleted. Star is the control (already correct on main); equals must match it.
+PK="$TMP/iepkgs"
+mkdir -p "$PK/pkg_a/src/lib" "$PK/pkg_b/src/lib" "$PK/lib"
+printf 'export function build() { return 1 }\n' >"$PK/lib/y.ts"
+printf 'export function build() { return 4 }\n' >"$PK/y.ts"
+printf 'export function build() { return 1 }\n' >"$PK/pkg_a/src/lib/y.ts"
+printf 'export function build() { return 2 }\n' >"$PK/pkg_b/src/lib/y.ts"
+printf "import * as y from './lib/y';\nexport function viaStarA() { return y.build() }\n" >"$PK/pkg_a/src/s.ts"
+printf "import y = require('./lib/y');\nexport function viaEqA() { return y.build() }\n" >"$PK/pkg_a/src/u.ts"
+printf "import * as y from './lib/y';\nexport function viaStarB() { return y.build() }\n" >"$PK/pkg_b/src/s.ts"
+printf "import y = require('./lib/y');\nexport function viaEqB() { return y.build() }\n" >"$PK/pkg_b/src/u.ts"
+"$BIN" "$PK" --no-cache --callers=build >"$TMP/pk.callers" 2>/dev/null
+ie_has pk.callers '<s t="fn" n="viaStarA" p="pkg_a/src/s.ts:2" of_def="2"' "pkg_a star binds pkg_a/src/lib/y.ts"
+ie_has pk.callers '<s t="fn" n="viaStarB" p="pkg_b/src/s.ts:2" of_def="3"' "pkg_b star binds pkg_b/src/lib/y.ts"
+ie_has pk.callers '<s t="fn" n="viaEqA" p="pkg_a/src/u.ts:2" of_def="2"' "pkg_a import-equals binds its own lib/y.ts"
+ie_has pk.callers '<s t="fn" n="viaEqB" p="pkg_b/src/u.ts:2" of_def="3"' "pkg_b import-equals binds its own lib/y.ts"
+rm -f "$PK/pkg_b/src/lib/y.ts"
+"$BIN" "$PK" --no-cache --callers=build >"$TMP/pk2.callers" 2>/dev/null
+"$BIN" "$PK" --no-cache --impact=pkg_a/src/lib/y.ts >"$TMP/pk2.a" 2>/dev/null
+"$BIN" "$PK" --no-cache --impact=lib/y.ts >"$TMP/pk2.root" 2>/dev/null
+"$BIN" "$PK" --no-cache --impact=y.ts >"$TMP/pk2.base" 2>/dev/null
+ie_has pk2.callers '<s t="fn" n="viaStarA" p="pkg_a/src/s.ts:2" of_def="2"' "after the delete, pkg_a star still binds its own file"
+ie_has pk2.callers '<s t="fn" n="viaEqA" p="pkg_a/src/u.ts:2" of_def="2"' "after the delete, pkg_a import-equals still binds its own file"
+ie_has pk2.callers '<dc in="viaStarB"' "after the delete, pkg_b star stays declined"
+ie_has pk2.callers '<dc in="viaEqB"' "after the delete, pkg_b import-equals stays declined"
+ie_hasnt pk2.callers '<s t="fn" n="viaEqB"' "pkg_b import-equals does not bind some other build()"
+ie_has pk2.a 'importers="2"' "pkg_a's file keeps its two importers (star and equals) and not pkg_b"
+ie_hasnt pk2.a 'pkg_b/' "pkg_b is not an importer of pkg_a's file"
+ie_has pk2.root 'importers="0"' "root lib/y.ts gains no importer from either package"
+ie_has pk2.base 'importers="0"' "a root y.ts that only shares the basename gains no importer"
+
+# Type-only draws the file edge and does not prove the call (same shape as `import type * as`).
+TY="$TMP/ietype"
+mkdir -p "$TY/lib" "$TY/decoy"
+printf 'export function build() { return 1 }\n' >"$TY/lib/y.ts"
+printf 'export function build() { return 2 }\n' >"$TY/decoy/y.ts"
+printf "import type y = require('./lib/y');\nexport function viaType() { return y.build() }\n" >"$TY/use_type.ts"
+"$BIN" "$TY" --no-cache --impact=lib/y.ts >"$TMP/ty.impact" 2>/dev/null
+"$BIN" "$TY" --no-cache --callers=build >"$TMP/ty.callers" 2>/dev/null
+ie_has ty.impact '<f p="use_type.ts"/>' "import type y = require draws the file edge"
+if grep -q 'n="viaType"[^>]*of_def="2"' "$TMP/ty.callers" && ! grep -q 'n="viaType"[^>]*of_def="2~' "$TMP/ty.callers"; then
+  no "import-equals: import type y = require proved viaType's call"
+else
+  ok "import-equals: import type y = require does not prove viaType's call"
+fi
+
+# A local `y` hides the import. The file edge still names the module; the call stays on the local method.
+SH="$TMP/ieshadow"
+mkdir -p "$SH/lib" "$SH/decoy"
+printf 'export function build() { return 1 }\n' >"$SH/lib/y.ts"
+printf 'export function build() { return 2 }\n' >"$SH/decoy/y.ts"
+printf "import y = require('./lib/y');\nexport function viaShadowEq() { const y = { build() { return 9 } }; return y.build() }\n" >"$SH/shadow_eq.ts"
+"$BIN" "$SH" --no-cache --impact=lib/y.ts >"$TMP/sh.impact" 2>/dev/null
+"$BIN" "$SH" --no-cache --callers=build >"$TMP/sh.callers" 2>/dev/null
+ie_has sh.impact '<f p="shadow_eq.ts"/>' "a shadowed import-equals is still an importer of lib/y.ts"
+ie_has sh.callers '<s t="fn" n="viaShadowEq" p="shadow_eq.ts:2" via="name" of_def="1~n" sites_at="2"/>' "viaShadowEq stays on the local build, not lib/y.ts"
+
+# Forms that must not gain a resolved edge to lib/y.ts or to an in-tree basename.
+NM="$TMP/ienear"
+mkdir -p "$NM/lib"
+printf 'export function build() { return 1 }\n' >"$NM/lib/y.ts"
+printf 'export function build() { return 9 }\n' >"$NM/lodash.ts"
+printf "namespace N { import w = require('./lib/y'); export function inner() { return w.build() } }\n" >"$NM/use_ns.ts"
+printf 'declare module "amb" { import q = require("./lib/y"); }\nexport function ambientUser() { return 1 }\n' >"$NM/use_amb.ts"
+printf "namespace B { export namespace C { export function build() { return 4 } } }\nimport a = B.C;\nexport function viaAlias() { return a.build() }\n" >"$NM/use_alias.ts"
+printf "export import y = require('./lib/y');\nexport function viaExport() { return y.build() }\n" >"$NM/use_export.ts"
+printf "import y = require('lodash');\nexport function viaBare() { return y.build() }\n" >"$NM/bare_eq.ts"
+"$BIN" "$NM" --no-cache --deps >"$TMP/nm.deps" 2>/dev/null
+"$BIN" "$NM" --no-cache --impact=lib/y.ts >"$TMP/nm.impact" 2>/dev/null
+"$BIN" "$NM" --no-cache --impact=lodash.ts >"$TMP/nm.lodash" 2>/dev/null
+"$BIN" "$NM" --no-cache --callers=build >"$TMP/nm.callers" 2>/dev/null
+ie_has nm.impact 'importers="0"' "namespace, ambient, alias and export-import are not importers of lib/y.ts"
+ie_has nm.lodash 'importers="0"' "require('lodash') is not an importer of an in-tree lodash.ts"
+ie_has nm.deps '<f p="bare_eq.ts" includes="1" afferent="0" instab="0.00" transitive="1"><inc t="lodash"/>' "require('lodash') is recorded unresolved, like import * as from 'lodash'"
+ie_hasnt nm.deps '<f p="use_ns.ts"' "a namespace import-equals draws no Include"
+ie_hasnt nm.deps '<f p="use_amb.ts"' "an ambient import-equals draws no Include"
+ie_hasnt nm.deps '<f p="use_alias.ts"' "import a = B.C draws no Include"
+ie_hasnt nm.deps '<f p="use_export.ts"' "export import draws no Include (a different node, out of scope)"
+if grep -q 'n="viaBare"[^>]*of_def="[0-9]"' "$TMP/nm.callers"; then
+  no "import-equals: require('lodash') proved viaBare"
+else
+  ok "import-equals: require('lodash') does not prove viaBare"
 fi
 
 bash "$ROOT/test/lib/jsimportalias.sh" "$BIN" || fail=1

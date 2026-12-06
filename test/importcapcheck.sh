@@ -471,11 +471,14 @@ fi
 #   J2  exact edge list, in source order, for .ts .js .tsx .mjs .cjs .jsx and the .astro frontmatter —
 #       ES default/named/namespace/side-effect/type imports, three re-export spellings, CommonJS in every
 #       container shape the walk entered (declaration, assignment, export, callback, await, if/try/for…)
-#   J3  THE NEGATIVES — the query matches ANY `x('s')` call at ANY depth; every `neg_*` specifier below is
+#   J3  THE NEGATIVES — the query matches ANY `x('s')` call at ANY depth; every other `neg_*` specifier below is
 #       a shape the walk never turned into an edge (member callee, `.foo` chained on the call, ternary,
 #       array, two arguments, a comment before the string, template literal, computed, `require.resolve`,
-#       a `new` argument, TS `import x = require()`, a `declare module` body, a class method) and none may
-#       become one. The leading text gate (callee is `require`/`import`) and the reach rule are what hold.
+#       a `new` argument, a `declare module` body, a namespace body, a class method) and none may become one.
+#       #550 moves the two file-scope forms out of that list: `import eq = require("./neg_import_equals")` and
+#       `import type eq2 = require("./neg_import_equals_type")` are edges, in source order, like `import * as`.
+#       `namespace NS { import w = require("./neg_ns_equals") }` and the ambient `neg_ambient` stay negatives:
+#       the reach rule still refuses them. The leading text gate and that reach rule are what hold.
 #   J4  the LAZY bit — a require()/import() written inside a function body is lazy="1" on --impact's import
 #       tier; a top-level one carries no lazy=; one file required both ways carries none either (the pair rule)
 #   J5  the use-site half — --uses reports the import-role ref of a named import
@@ -602,8 +605,8 @@ web_fixture() {   # $1 = an empty directory
 }
 
 # The expected Include targets per file, in source order, as one space-separated line each — read off the
-# PRE-CHANGE binary on exactly this fixture. 40 / 15 / 4 / 3 / 2 / 1 / 3 edges.
-W_MAIN_TS='./es_default ./es_named ./es_namespace ./es_sideeffect ./es_type_named ./es_type_default ./es_inline_type ./es_default_and_named ./es_import_attributes ./re_star ./re_default ./re_default_as_single_quote ./re_star_as ./re_named_as ./re_type ./cjs_const ./cjs_destructured ./cjs_var_single ./cjs_bare ./cjs_module_exports ./dyn_await ./cjs_optional_call ./fn_arg_nested ./lazy_function ./lazy_arrow ./lazy_getter ./if_then ./if_else ./try_body ./catch_body ./for_body ./export_default_require ./export_const_require ./export_fn_dynamic ./callback_fn ./callback_arrow ./callback_second ./paren_require ./await_require ./labeled'
+# PRE-CHANGE binary on exactly this fixture, plus the two #550 import-equals edges (42 / 15 / 4 / 3 / 2 / 1 / 3).
+W_MAIN_TS='./es_default ./es_named ./es_namespace ./es_sideeffect ./es_type_named ./es_type_default ./es_inline_type ./es_default_and_named ./es_import_attributes ./re_star ./re_default ./re_default_as_single_quote ./re_star_as ./re_named_as ./re_type ./neg_import_equals ./neg_import_equals_type ./cjs_const ./cjs_destructured ./cjs_var_single ./cjs_bare ./cjs_module_exports ./dyn_await ./cjs_optional_call ./fn_arg_nested ./lazy_function ./lazy_arrow ./lazy_getter ./if_then ./if_else ./try_body ./catch_body ./for_body ./export_default_require ./export_const_require ./export_fn_dynamic ./callback_fn ./callback_arrow ./callback_second ./paren_require ./await_require ./labeled'
 W_MAIN_JS='./es_default ./es_named ./es_namespace ./es_sideeffect ./re_star ./re_star_as ./re_named_as ./cjs_const ./cjs_destructured ./cjs_bare ./cjs_module_exports ./dyn_await ./lazy_function ./lazy_arrow ./lazy_exports_fn'
 W_COMP_TSX='react ./tsx_button ./tsx_card ./tsx_cjs'
 W_MOD_MJS='./mjs_import ./mjs_reexport ./mjs_cjs'
@@ -649,13 +652,19 @@ for pair in "main.ts:$W_MAIN_TS" "main.js:$W_MAIN_JS" "comp.tsx:$W_COMP_TSX" "mo
         printf '    expected: %s\n    got:      %s\n' "$want" "${got:-<none>}"
     fi
 done
-[ "$WEB_BAD" -eq 0 ] && ok "J2: exact Include set and order for .ts .js .tsx .mjs .cjs .jsx and the .astro frontmatter (68 edges)"
+[ "$WEB_BAD" -eq 0 ] && ok "J2: exact Include set and order for .ts .js .tsx .mjs .cjs .jsx and the .astro frontmatter (70 edges)"
 NEG=$(grep -o '<inc t="[^"]*neg_[^"]*"' "$TMP/web.deps.xml" | wc -l | tr -d '[:space:]')
 EDGES=$(grep -o '<inc t=' "$TMP/web.deps.xml" | wc -l | tr -d '[:space:]')
-if [ "$NEG" = "0" ] && [ "${EDGES:-0}" -eq 68 ]; then
-    ok "J3: no neg_* specifier became an edge (the query is broader than a module load; the text gate and the reach rule hold)"
+# #550: the only neg_* edges are the two file-scope import-equals specifiers. A namespace or ambient one joining them is a reach bug.
+if [ "$NEG" = "2" ] && [ "${EDGES:-0}" -eq 70 ] \
+   && grep -q '<inc t="./neg_import_equals"' "$TMP/web.deps.xml" \
+   && grep -q '<inc t="./neg_import_equals_type"' "$TMP/web.deps.xml" \
+   && ! grep -q '<inc t="./neg_ns_equals"' "$TMP/web.deps.xml" \
+   && ! grep -q '<inc t="./neg_ambient"' "$TMP/web.deps.xml" \
+   && ! grep -q '<inc t="./neg_ns_const"' "$TMP/web.deps.xml"; then
+    ok "J3: file-scope import-equals is an edge (value and type-only); namespace, ambient and every other neg_* stay out (70 edges)"
 else
-    no "J3: neg_* edges=${NEG:-?} (want 0), total edges=${EDGES:-?} (want 68)"
+    no "J3: neg_* edges=${NEG:-?} (want 2, only ./neg_import_equals and ./neg_import_equals_type), total edges=${EDGES:-?} (want 70)"
 fi
 
 # ── J4: the LAZY bit, re-derived from ancestry ────────────────────────────────────────────────────────
